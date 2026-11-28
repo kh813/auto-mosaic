@@ -11,11 +11,12 @@ def test_default_config():
     assert config.detect_plates is False
     assert config.model.name == "scrfd_10g_bnkps.onnx"
     assert config.plate_model.name == "license-plate-finetune-v1n.onnx"
-    assert config.plate_model.conf_threshold == pytest.approx(0.40)
+    assert config.plate_model.conf_threshold == pytest.approx(0.25)
     assert config.plate_model.shape == "rounded_rect"
     assert config.blur.type == "gaussian"
-    assert config.tracking.padding_backward == 4
-    assert config.tracking.padding_forward == 8
+    assert config.tracking.padding_backward == 0
+    assert config.tracking.padding_forward == 0
+    assert config.tracking.min_detections == 3
     assert config.tracking.max_missing_frames == 16
     assert config.output.codec == "auto"
     assert config.output.crf == 23

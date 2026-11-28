@@ -17,11 +17,11 @@ model:
 # License plate detection model settings
 plate_model:
   name: "license-plate-finetune-v1n.onnx" # YOLOv11n ONNX model for license plates
-  conf_threshold: 0.40           # License plate detection confidence threshold (0.0 - 1.0)
+  conf_threshold: 0.25           # License plate detection confidence threshold (0.0 - 1.0)
   nms_threshold: 0.45            # Non-maximum suppression IoU threshold
   min_plate_size: 12             # Minimum license plate size (short side in pixels)
-  margin_x: 0.15                 # Horizontal expansion ratio for license plate bounding box
-  margin_y: 0.15                 # Vertical expansion ratio for license plate bounding box
+  margin_x: 0.20                 # Horizontal expansion ratio for license plate bounding box
+  margin_y: 0.20                 # Vertical expansion ratio for license plate bounding box
   shape: "rounded_rect"          # Options: "rounded_rect" (recommended for plates with soft rounded edges), "rect", or "ellipse"
   vehicle_model: "yolo11n.onnx"  # YOLOv11n vehicle validation model
   require_vehicle: true          # Strictly validate that license plate is located on a detected vehicle
@@ -30,8 +30,10 @@ plate_model:
 tracking:
   iou_threshold: 0.25            # Strict spatial IoU threshold for matching tracklets
   max_missing_frames: 16         # Number of missing frames before track is dropped (at 30fps)
-  padding_backward: 4            # Number of frames to extend blur backward safely (stationary hold)
-  padding_forward: 8             # Number of frames to extend blur forward after face disappearance (at 30fps)
+  padding_backward: 0            # Number of frames to extend blur backward before detection (0 = strictly detect in-frame, no extrapolation)
+  padding_forward: 0             # Number of frames to extend blur forward after face disappearance (0 = strictly detect in-frame, no extrapolation)
+  min_detections: 3              # Minimum detections to confirm a track (filters out transient 1-2 frame false positives)
+  max_interpolation_gap: 16      # Maximum frame gap between detections inside the same track to interpolate
   auto_scale_by_fps: true        # Automatically scale padding & missing frames based on video FPS (e.g. 60/120/240fps)
   base_fps: 30.0                 # Reference FPS baseline for the padding frame settings
 
@@ -39,10 +41,10 @@ tracking:
 blur:
   type: "gaussian"               # Options: "gaussian" or "mosaic"
   shape: "ellipse"               # Options: "ellipse" (round) or "rect" (rectangular)
-  strength: 51                   # Gaussian blur kernel size (odd integer, e.g. 51) or sigma
-  mosaic_block_size: 28          # Mosaic block size in pixels (if type == "mosaic")
-  margin_x: 0.50                 # Horizontal expansion ratio of bounding box (e.g. 0.50 = 50% on each side)
-  margin_y: 0.50                 # Vertical expansion ratio of bounding box
+  strength: 79                   # Gaussian blur kernel size (odd integer, e.g. 79) or sigma
+  mosaic_block_size: 40          # Mosaic block size in pixels (if type == "mosaic")
+  margin_x: 0.60                 # Horizontal expansion ratio of bounding box (e.g. 0.60 = 60% on each side)
+  margin_y: 0.60                 # Vertical expansion ratio of bounding box
 
 # False positive reduction filters
 filters:
@@ -76,7 +78,7 @@ filters:
 output:
   codec: "auto"                  # Options: "auto" (match input video codec), "hevc" (libx265), or "h264" (libx264)
   crf: 23                        # Constant Rate Factor (23 recommended for optimal balance and ~50% size reduction, 18 for archival quality)
-  preset: "medium"               # Encoder preset (ultrafast, fast, medium, slow)
+  preset: "faster"               # Encoder preset (faster, medium, slow - faster maximizes GPU/CPU throughput)
   bit_depth: "auto"              # Options: "auto" (match input), "8bit" (force 8-bit for size & compatibility), "10bit"
   preserve_color_tags: true      # Preserve BT.2020 / BT.709 color tags and ranges
   output_dir: ""                 # Default is same directory as input file

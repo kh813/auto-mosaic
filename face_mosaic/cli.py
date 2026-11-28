@@ -111,7 +111,7 @@ def main():
         "--plate-conf",
         type=float,
         default=None,
-        help="License plate detection confidence threshold (0.0 - 1.0, default: 0.40)"
+        help="License plate detection confidence threshold (0.0 - 1.0, default: 0.25)"
     )
     parser.add_argument(
         "--plate-model",
@@ -153,13 +153,19 @@ def main():
         "--pad-back",
         type=int,
         default=None,
-        help="Frames to pad backward before face appearance (default: 12)"
+        help="Frames to pad backward before face appearance (default: 0, no extrapolation)"
     )
     parser.add_argument(
         "--pad-fwd",
         type=int,
         default=None,
-        help="Frames to pad forward after face disappearance (default: 24)"
+        help="Frames to pad forward after face disappearance (default: 0, no extrapolation)"
+    )
+    parser.add_argument(
+        "--min-detections",
+        type=int,
+        default=None,
+        help="Minimum detections required to confirm a track (filters out transient noise, default: 3)"
     )
     parser.add_argument(
         "--codec",
@@ -295,6 +301,8 @@ def main():
         config.tracking.padding_backward = args.pad_back
     if args.pad_fwd is not None:
         config.tracking.padding_forward = args.pad_fwd
+    if args.min_detections is not None:
+        config.tracking.min_detections = args.min_detections
     if args.codec:
         config.output.codec = args.codec
     if args.crf is not None:

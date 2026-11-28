@@ -842,16 +842,16 @@ class MainWindow(QMainWindow):
         self.spin_margin = QSpinBox()
         self.spin_margin.setRange(0, 100)
         self.spin_margin.setSingleStep(5)
-        self.spin_margin.setValue(55)
+        self.spin_margin.setValue(60)
         grid.addWidget(self.spin_margin, 3, 1)
 
         self.lbl_strength = QLabel("Blur Strength (odd):")
         self._lbl_strength_info = _make_info(
             "<b>ぼかし強度</b><br>"
             "Gaussian モード時: カーネルサイズ（奇数）。大きいほど強くぼかします。<br>"
-            "　推奨: 61〜99 / デフォルト: 71<br><br>"
+            "　推奨: 61〜99 / デフォルト: 79<br><br>"
             "Mosaic モード時: ブロックサイズ（ピクセル）。大きいほどモザイクが粗く強力になります。<br>"
-            "　推奨: 32〜48（判別不能）/ デフォルト: 36"
+            "　推奨: 32〜48（判別不能）/ デフォルト: 40"
         )
         _row_strength_right = QHBoxLayout()
         _row_strength_right.setContentsMargins(0, 0, 0, 0)
@@ -864,7 +864,7 @@ class MainWindow(QMainWindow):
         self.spin_strength = QSpinBox()
         self.spin_strength.setRange(3, 199)
         self.spin_strength.setSingleStep(2)
-        self.spin_strength.setValue(71)
+        self.spin_strength.setValue(79)
         grid.addWidget(self.spin_strength, 3, 3)
 
         # ---- Row 4: Blur Type / Blur Shape ----
@@ -901,32 +901,32 @@ class MainWindow(QMainWindow):
         grid.addLayout(_label_with_info(
             "Pad Backward (f):",
             "<b>後方パディング (Pad Backward)</b><br>"
-            "顔やナンバープレートが最初に検出されたフレームより何フレーム前からモザイクを適用するか。<br><br>"
-            "正面から歩いてくる人物や接近する車両は検出される前から映り込みます。<br>"
-            "この値を増やすことで、遠方から接近する被写体もしっかり先行モザイクできます。<br><br>"
-            "<b>推奨: 8〜16フレーム</b> (30fps の場合 ≈ 0.3〜0.5秒分)<br>"
-            "デフォルト: 12フレーム"
+            "顔やナンバープレートが最初に検出されたフレームより何フレーム前からモザイクを先行適用するか。<br><br>"
+            "<b>推奨: 0フレーム（推測なし・顔のない場所への過剰モザイク防止）</b><br>"
+            "0に設定すると、顔が現れる前の背景にモザイクが出るのを防ぎます。<br>"
+            "同一被写体の中間フレーム欠損は自動補間されます。<br>"
+            "デフォルト: 0フレーム"
         ), 5, 0)
 
         self.spin_pad_back = QSpinBox()
         self.spin_pad_back.setRange(0, 120)
-        self.spin_pad_back.setValue(12)
+        self.spin_pad_back.setValue(0)
         grid.addWidget(self.spin_pad_back, 5, 1)
 
         grid.addLayout(_label_with_info(
             "Pad Forward (f):",
             "<b>前方パディング (Pad Forward)</b><br>"
             "顔やナンバープレートが最後に検出されたフレームより何フレーム後までモザイクを継続するか。<br><br>"
-            "歩行中やすれ違い時に顔や車両が横を向いて検出が切れた場合も、<br>"
-            "この値のフレーム数だけモザイクを延長して露出を防ぎます。<br><br>"
-            "<b>推奨: 20〜36フレーム</b> (30fps基準で約0.7〜1.2秒)<br>"
-            "デフォルト: 24フレーム (約0.8秒分)<br><br>"
-            "<i>💡 60fps / 120fps / 240fps などの動画では、FPSに応じて自動的にフレーム数がスケールされるため、実時間でのモザイク継続時間は均一に維持されます。</i>"
+            "<b>推奨: 0フレーム（推測なし・顔のない場所への過剰モザイク防止）</b><br>"
+            "0に設定すると、顔が画面外に消えたり振り返ったりした後に背景へモザイクが残るのを防止します。<br>"
+            "同一被写体の一時的な検出外れは中間フレーム補間でしっかり保護されます。<br>"
+            "デフォルト: 0フレーム<br><br>"
+            "<i>💡 60fps / 120fps / 240fps などの動画では、数値を設定した場合でもFPSに応じて自動スケーリングされます。</i>"
         ), 5, 2)
 
         self.spin_pad_fwd = QSpinBox()
         self.spin_pad_fwd.setRange(0, 120)
-        self.spin_pad_fwd.setValue(24)
+        self.spin_pad_fwd.setValue(0)
         grid.addWidget(self.spin_pad_fwd, 5, 3)
 
         # ---- Row 6: Output Codec (spans cols 1..3) ----
@@ -1153,10 +1153,10 @@ class MainWindow(QMainWindow):
     def _on_blur_type_changed(self, text: str):
         if text.lower() == "mosaic":
             self.lbl_strength.setText("Mosaic Block Size:")
-            self.spin_strength.setValue(36)
+            self.spin_strength.setValue(40)
         else:
             self.lbl_strength.setText("Blur Strength (odd):")
-            self.spin_strength.setValue(71)
+            self.spin_strength.setValue(79)
 
     def _select_files(self):
         start_dir = self.last_open_dir

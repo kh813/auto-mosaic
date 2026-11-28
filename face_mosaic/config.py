@@ -20,29 +20,31 @@ class PlateModelConfig:
     name: str = "license-plate-finetune-v1n.onnx"
     vehicle_model: str = "yolo11n.onnx"
     require_vehicle: bool = True  # First detect vehicle, only blur plates on detected vehicles
-    conf_threshold: float = 0.40
+    conf_threshold: float = 0.25
     nms_threshold: float = 0.45
     min_plate_size: int = 12
-    margin_x: float = 0.15
-    margin_y: float = 0.15
+    margin_x: float = 0.20
+    margin_y: float = 0.20
     shape: str = "rounded_rect"  # "rounded_rect" (recommended for plates), "ellipse", or "rect"
 
 @dataclass
 class TrackingConfig:
     iou_threshold: float = 0.25
     max_missing_frames: int = 16
-    padding_backward: int = 4
-    padding_forward: int = 8
+    padding_backward: int = 0
+    padding_forward: int = 0
+    min_detections: int = 3
+    max_interpolation_gap: int = 16
     auto_scale_by_fps: bool = True
     base_fps: float = 30.0
 
 @dataclass
 class BlurConfig:
     type: str = "gaussian"  # "gaussian" or "mosaic"
-    strength: int = 71      # Gaussian blur kernel size (odd, enhanced default for stronger anonymity)
-    mosaic_block_size: int = 36  # Mosaic block pixel size
-    margin_x: float = 0.55  # Safe boundary margins to prevent exposure during body sway
-    margin_y: float = 0.55
+    strength: int = 79      # Gaussian blur kernel size (odd, enhanced default for stronger anonymity)
+    mosaic_block_size: int = 40  # Mosaic block pixel size
+    margin_x: float = 0.60  # Safe boundary margins to prevent exposure during body sway
+    margin_y: float = 0.60
     shape: str = "ellipse"  # "ellipse" (round) or "rect"
 
 @dataclass
@@ -80,7 +82,7 @@ class FiltersConfig:
 class OutputConfig:
     codec: str = "auto"  # "auto" (match input video), "hevc", or "h264"
     crf: int = 23
-    preset: str = "medium"
+    preset: str = "faster"
     bit_depth: str = "auto"  # "auto" (match input video), "8bit", "10bit"
     preserve_color_tags: bool = True
     output_dir: str = ""

@@ -313,6 +313,7 @@ class VideoReader:
         cmd = [
             ffmpeg_bin,
             "-v", "error",
+            "-hwaccel", "auto",
             "-threads", "0",
             "-i", self.filepath,
         ]
@@ -340,14 +341,15 @@ class VideoReader:
 
     def __iter__(self) -> Generator[np.ndarray, None, None]:
         while True:
-            raw_bytes = self.process.stdout.read(self.frame_size)
-            if not raw_bytes or len(raw_bytes) < self.frame_size:
+            buf = bytearray(self.frame_size)
+            n = self.process.stdout.readinto(buf)
+            if not n or n < self.frame_size:
                 ret = self.process.poll()
                 if ret is not None and ret != 0:
                     err = self.process.stderr.read().decode('utf-8', errors='replace')
                     raise RuntimeError(f"FFmpeg read error (code {ret}): {err}")
                 break
-            frame = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((self.out_height, self.out_width, 3))
+            frame = np.frombuffer(buf, dtype=np.uint8).reshape((self.out_height, self.out_width, 3))
             yield frame
 
     def close(self):
@@ -515,13 +517,13 @@ class VideoWriter:
                     enc_args = ["-c:v", enc, "-profile:v", "high", "-q:v", vt_q, "-pix_fmt", "nv12"]
             elif hw_mode == "qsv":
                 enc = "hevc_qsv" if is_hevc else "h264_qsv"
-                qsv_p = QSV_PRESET_MAP.get(preset.lower(), "medium")
+                qsv_p = QSV_PRESET_MAP.get(preset.lower(), "faster")
                 if is_hevc:
                     pix = "p010le" if is_10bit else "nv12"
                     prof = "main10" if is_10bit else "main"
-                    enc_args = ["-c:v", enc, "-profile:v", prof, "-global_quality", str(crf), "-preset", qsv_p, "-pix_fmt", pix, "-flags", "+cgop"]
+                    enc_args = ["-c:v", enc, "-profile:v", prof, "-global_quality", str(crf), "-preset", qsv_p, "-async_depth", "4", "-pix_fmt", pix, "-flags", "+cgop"]
                 else:
-                    enc_args = ["-c:v", enc, "-profile:v", "high", "-global_quality", str(crf), "-preset", qsv_p, "-pix_fmt", "nv12", "-flags", "+cgop"]
+                    enc_args = ["-c:v", enc, "-profile:v", "high", "-global_quality", str(crf), "-preset", qsv_p, "-async_depth", "4", "-pix_fmt", "nv12", "-flags", "+cgop"]
             elif hw_mode == "amf":
                 enc = "hevc_amf" if is_hevc else "h264_amf"
                 if is_hevc:
@@ -632,7 +634,7 @@ class VideoWriter:
                 )
 
         # Asynchronous background pipe writer thread (decouples rendering from stdin pipe)
-        self.queue: queue.Queue = queue.Queue(maxsize=16)
+        self.queue: queue.Queue = queue.Queue(maxsize=32)
         self.writer_error: Optional[Exception] = None
         self.writer_thread = threading.Thread(target=self._writer_worker, daemon=True)
         self.writer_thread.start()
@@ -644,7 +646,8 @@ class VideoWriter:
                 if item is None:
                     break
                 if isinstance(item, np.ndarray):
-                    self.process.stdin.write(item.tobytes())
+                    # Zero-copy buffer streaming into stdin pipe (avoids 25MB allocation/copy per frame)
+                    self.process.stdin.write(item.data)
                 else:
                     self.process.stdin.write(item)
         except Exception as e:

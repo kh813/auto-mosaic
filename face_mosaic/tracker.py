@@ -35,12 +35,12 @@ def compute_track_match_score(
 ) -> float:
     """
     Compute matching affinity between a tracklet box (predicted or latest) and a detection box.
-    Enforces strict spatial consistency to prevent tracking jumps between adjacent vehicles,
-    while allowing smooth soft-matching across moving human faces to prevent track fragmentation.
+    Enforces strict spatial consistency to prevent tracking jumps between adjacent vehicles or people,
+    completely preventing mosaic boxes from drifting/jumping across different faces or plates.
     """
     iou = compute_iou(box_a, box_b)
     if iou >= 0.20:
-        return max(iou, 0.35 + 0.65 * iou)
+        return max(iou, 0.40 + 0.60 * iou)
     if iou >= 0.05:
         return max(iou, 0.25 + 0.50 * iou)
 
@@ -49,14 +49,14 @@ def compute_track_match_score(
     if is_plate:
         return 0.0
 
-    # Human faces: check spatial consistency & scale continuity for moving subjects
+    # Human faces: check spatial consistency & scale continuity
     w1, h1 = box_a[2] - box_a[0], box_a[3] - box_a[1]
     w2, h2 = box_b[2] - box_b[0], box_b[3] - box_b[1]
     if w1 <= 0 or h1 <= 0 or w2 <= 0 or h2 <= 0:
         return 0.0
 
     scale_ratio = (w2 * h2) / (w1 * h1)
-    if not (0.35 <= scale_ratio <= 2.8):
+    if not (0.40 <= scale_ratio <= 2.50):
         return 0.0
 
     c1_x, c1_y = (box_a[0] + box_a[2]) / 2.0, (box_a[1] + box_a[3]) / 2.0
@@ -64,9 +64,6 @@ def compute_track_match_score(
     dist = np.hypot(c1_x - c2_x, c1_y - c2_y)
 
     diag = np.hypot(max(w1, w2), max(h1, h2))
-    # Allowed search distance:
-    # At dt=1, allow motion up to 0.75x diagonal (smoothly accommodating walking/turning/panning without jumping to adjacent faces)
-    # Across missed frames (dt > 1), expand adaptively with dt
     max_dist = diag * (0.75 + 0.50 * min(dt - 1, 4))
     if dist < max_dist:
         score = 0.30 + 0.35 * (1.0 - dist / max_dist)
@@ -157,6 +154,109 @@ class Tracklet:
         pred[3] = max(pred[3], pred[1] + h * 0.5)
         return pred
 
+    def is_fully_out_of_frame(self, box: np.ndarray, img_w: int, img_h: int) -> bool:
+        """Check if bbox is 100% outside of the visible canvas."""
+        return (box[2] <= 0.0) or (box[0] >= float(img_w)) or (box[3] <= 0.0) or (box[1] >= float(img_h))
+
+    def get_center_velocity(self) -> Tuple[float, float]:
+        """
+        Estimate velocity of the bounding box center (cx, cy) over recent detections.
+        Using center coordinates avoids edge-clipping distortions when hitting screen boundaries.
+        """
+        frame_keys = sorted(self.frames.keys())
+        if len(frame_keys) < 2:
+            return 0.0, 0.0
+
+        # Look back up to 8 frames to get a robust motion trend
+        recent_keys = frame_keys[-min(8, len(frame_keys)):]
+        dt = recent_keys[-1] - recent_keys[0]
+        if dt <= 0:
+            return 0.0, 0.0
+
+        c_start_x = (self.frames[recent_keys[0]][0] + self.frames[recent_keys[0]][2]) / 2.0
+        c_start_y = (self.frames[recent_keys[0]][1] + self.frames[recent_keys[0]][3]) / 2.0
+        c_end_x = (self.frames[recent_keys[-1]][0] + self.frames[recent_keys[-1]][2]) / 2.0
+        c_end_y = (self.frames[recent_keys[-1]][1] + self.frames[recent_keys[-1]][3]) / 2.0
+
+        vcx = (c_end_x - c_start_x) / float(dt)
+        vcy = (c_end_y - c_start_y) / float(dt)
+        return float(vcx), float(vcy)
+
+    def is_exiting_screen(self, img_w: int, img_h: int) -> Tuple[bool, np.ndarray]:
+        """
+        Check if object is at/near the screen borders moving outwards to exit the frame.
+        Uses center motion trend and generous border margins so clipped AI detections
+        (e.g. at screen borders) never cause premature mosaic termination.
+        Returns (is_exiting, exit_velocity).
+        """
+        box = self.latest_bbox
+        w = max(5.0, box[2] - box[0])
+        h = max(5.0, box[3] - box[1])
+        vcx, vcy = self.get_center_velocity()
+
+        # Generous boundary margin: touching boundary or already partially cut off
+        border_x = max(40.0, w * 0.40)
+        border_y = max(40.0, h * 0.40)
+
+        exiting = False
+        exit_vel = np.array([vcx, vcy, vcx, vcy], dtype=np.float32)
+
+        # Right border: box reaches near right edge and moving right
+        if (box[2] >= img_w - border_x or box[0] >= img_w - w * 1.2) and vcx >= -0.10:
+            exiting = True
+            vx = max(vcx, max(3.0, w * 0.10))
+            exit_vel = np.array([vx, vcy, vx, vcy], dtype=np.float32)
+        # Left border: box reaches near left edge and moving left
+        elif (box[0] <= border_x or box[2] <= w * 1.2) and vcx <= 0.10:
+            exiting = True
+            vx = min(vcx, -max(3.0, w * 0.10))
+            exit_vel = np.array([vx, vcy, vx, vcy], dtype=np.float32)
+        # Bottom border: box reaches near bottom edge and moving down
+        elif (box[3] >= img_h - border_y or box[1] >= img_h - h * 1.2) and vcy >= -0.10:
+            exiting = True
+            vy = max(vcy, max(3.0, h * 0.10))
+            exit_vel = np.array([vcx, vy, vcx, vy], dtype=np.float32)
+        # Top border: box reaches near top edge and moving up
+        elif (box[1] <= border_y or box[3] <= h * 1.2) and vcy <= 0.10:
+            exiting = True
+            vy = min(vcy, -max(3.0, h * 0.10))
+            exit_vel = np.array([vcx, vy, vcx, vy], dtype=np.float32)
+        elif box[0] < 0.0 or box[2] > img_w or box[1] < 0.0 or box[3] > img_h:
+            # Partially outside visible canvas
+            exiting = True
+
+        return exiting, exit_vel
+
+    def is_receding(self) -> Tuple[bool, float, float]:
+        """
+        Check if object (e.g. car driving away into the distance) is shrinking and moving away.
+        Returns (is_receding, scale_change_per_frame, vcx, vcy).
+        """
+        frame_keys = sorted(self.frames.keys())
+        if len(frame_keys) < 4:
+            return False, 1.0, 0.0, 0.0
+
+        recent_keys = frame_keys[-min(12, len(frame_keys)):]
+        dt = recent_keys[-1] - recent_keys[0]
+        if dt <= 2:
+            return False, 1.0, 0.0, 0.0
+
+        b_start = self.frames[recent_keys[0]]
+        b_end = self.frames[recent_keys[-1]]
+        w_start = b_start[2] - b_start[0]
+        w_end = b_end[2] - b_end[0]
+
+        # Shrinking over time (moving into distance)
+        if w_start > 0 and w_end < w_start * 0.95:
+            scale_rate = (w_end / w_start) ** (1.0 / dt)
+            c_start_x, c_start_y = (b_start[0] + b_start[2]) / 2.0, (b_start[1] + b_start[3]) / 2.0
+            c_end_x, c_end_y = (b_end[0] + b_end[2]) / 2.0, (b_end[1] + b_end[3]) / 2.0
+            vcx = (c_end_x - c_start_x) / float(dt)
+            vcy = (c_end_y - c_start_y) / float(dt)
+            return True, scale_rate, float(vcx), float(vcy)
+
+        return False, 1.0, 0.0, 0.0
+
     def is_out_of_frame(self, img_w: int, img_h: int) -> bool:
         """
         Check if object has left the visible canvas or reached screen borders moving outwards.
@@ -188,8 +288,10 @@ class FaceTracker:
         self,
         iou_threshold: float = 0.3,
         max_missing_frames: int = 16,
-        padding_backward: int = 12,
-        padding_forward: int = 24,
+        padding_backward: int = 0,
+        padding_forward: int = 0,
+        min_detections: int = 1,
+        max_interpolation_gap: int = 16,
         filters_config: Optional[FiltersConfig] = None,
         fps: Optional[float] = None,
         auto_scale_by_fps: bool = True,
@@ -199,6 +301,7 @@ class FaceTracker:
         self.base_fps = base_fps
         self.video_fps = fps or base_fps
         self.auto_scale_by_fps = auto_scale_by_fps
+        self.min_detections = max(1, int(min_detections))
 
         # Automatically adapt padding & missing frames according to video FPS
         # (e.g. 60fps = 2x frames, 120fps = 4x frames, 240fps = 8x frames)
@@ -207,10 +310,12 @@ class FaceTracker:
             self.max_missing_frames = max(1, int(round(max_missing_frames * scale)))
             self.padding_backward = max(0, int(round(padding_backward * scale)))
             self.padding_forward = max(0, int(round(padding_forward * scale)))
+            self.max_interpolation_gap = max(1, int(round(max_interpolation_gap * scale)))
         else:
             self.max_missing_frames = max_missing_frames
-            self.padding_backward = padding_backward
-            self.padding_forward = padding_forward
+            self.padding_backward = max(0, int(padding_backward))
+            self.padding_forward = max(0, int(padding_forward))
+            self.max_interpolation_gap = max(1, int(max_interpolation_gap))
         
         self.next_track_id = 0
         self.active_tracks: List[Tracklet] = []
@@ -289,7 +394,20 @@ class FaceTracker:
                         continue
                     score_pred = compute_track_match_score(pred_box, det.bbox, dt=dt, is_plate=is_plate)
                     score_latest = compute_track_match_score(latest_box, det.bbox, dt=dt, is_plate=is_plate)
-                    ious[t_idx, d_idx] = max(score_pred, score_latest)
+                    best_score = max(score_pred, score_latest)
+
+                    # Cross-track stealing prevention:
+                    # If this match relies on distance with near-zero overlap (best_score < 0.35),
+                    # ensure det.bbox does not directly belong to another active track that already has significant IoU overlap!
+                    # This completely stops an active track (e.g. Woman A) from stealing Woman B's detection box.
+                    if best_score > 0 and compute_iou(latest_box, det.bbox) < 0.05 and compute_iou(pred_box, det.bbox) < 0.05:
+                        for o_idx, o_track in enumerate(self.active_tracks):
+                            if o_idx != t_idx and o_track.label == track.label:
+                                if compute_iou(o_track.latest_bbox, det.bbox) >= 0.15:
+                                    best_score = 0.0
+                                    break
+
+                    ious[t_idx, d_idx] = best_score
 
             # Greedy matching
             while True:
@@ -440,6 +558,10 @@ class FaceTracker:
             if not detected_frames:
                 continue
 
+            # Filter out short transient tracks (e.g. fewer than min_detections) to eliminate 1-2 frame false positives
+            if len(detected_frames) < self.min_detections:
+                continue
+
             min_f = detected_frames[0]
             max_f = detected_frames[-1]
             num_detections = len(detected_frames)
@@ -450,59 +572,121 @@ class FaceTracker:
                     return np.array([b[0], b[1], b[2], b[3], 1.0], dtype=np.float32)
                 return b
 
-            # Interpolate inside the track duration
+            # Interpolate inside the track duration between actual detections
+            # Only interpolate gaps that do not exceed max_interpolation_gap
             for f in range(min_f, max_f + 1):
                 if 0 <= f < total_frames:
                     if f in track.frames:
                         bbox = track.frames[f]
+                        frame_map[f].append(_tag_bbox(bbox))
                     else:
                         # Linear interpolation between closest prior and subsequent detections
                         prev_f = max(k for k in detected_frames if k < f)
                         next_f = min(k for k in detected_frames if k > f)
-                        alpha = (f - prev_f) / (next_f - prev_f)
-                        bbox = (1 - alpha) * track.frames[prev_f] + alpha * track.frames[next_f]
-                    frame_map[f].append(_tag_bbox(bbox))
+                        gap = next_f - prev_f
+                        if gap <= self.max_interpolation_gap:
+                            b_prev = track.frames[prev_f]
+                            b_next = track.frames[next_f]
+                            c_prev_x, c_prev_y = (b_prev[0] + b_prev[2]) / 2.0, (b_prev[1] + b_prev[3]) / 2.0
+                            c_next_x, c_next_y = (b_next[0] + b_next[2]) / 2.0, (b_next[1] + b_next[3]) / 2.0
+                            dist = np.hypot(c_next_x - c_prev_x, c_next_y - c_prev_y)
+                            w_avg = (b_prev[2] - b_prev[0] + b_next[2] - b_next[0]) / 2.0
+                            
+                            # Motion speed check: prevent sliding/drifting between two different nearby people
+                            # Allows up to 1.0x width per frame (or 65px/frame at 60fps), comfortably accommodating
+                            # fast walking/running/panning while strictly blocking jumps between distinct people.
+                            max_jump_v = max(w_avg * 1.0, 65.0)
+                            if (dist / float(gap)) <= max_jump_v:
+                                alpha = (f - prev_f) / float(gap)
+                                bbox = (1.0 - alpha) * b_prev + alpha * b_next
+                                frame_map[f].append(_tag_bbox(bbox))
+                            else:
+                                # Do NOT slide across different people; hold stationary near the closer detection
+                                if f - prev_f <= next_f - f:
+                                    frame_map[f].append(_tag_bbox(b_prev))
+                                else:
+                                    frame_map[f].append(_tag_bbox(b_next))
 
-            # Adaptive padding based on track maturity and persistence
-            is_offscreen = track.is_out_of_frame(img_w, img_h)
-            if num_detections == 1:
-                active_pad_back = min(self.padding_backward, 3)
-                active_pad_fwd = min(self.padding_forward, 4)
-            elif num_detections == 2:
-                active_pad_back = min(self.padding_backward, 6)
-                active_pad_fwd = min(self.padding_forward, 8)
-            else:
-                active_pad_back = self.padding_backward
-                active_pad_fwd = self.padding_forward
+            # Exit continuation:
+            # If the subject is exiting the screen (partially out or moving outwards near the border),
+            # continue placing blur until the bounding box is FULLY outside the screen canvas.
+            # This ensures faces and plates never lose mosaic while partially visible at frame borders.
+            is_exiting, exit_vel = track.is_exiting_screen(img_w, img_h)
+            if is_exiting:
+                curr_box = track.frames[max_f].copy()
+                for exit_step in range(1, 121):
+                    target_f = max_f + exit_step
+                    if target_f >= total_frames:
+                        break
+                    curr_box = curr_box + exit_vel
+                    # Stop as soon as the bounding box has completely left the visible screen
+                    if track.is_fully_out_of_frame(curr_box, img_w, img_h):
+                        break
+                    frame_map[target_f].append(_tag_bbox(curr_box))
 
-            # Apply backward padding (before start): stationary hold with safety margin (no phantom velocity drift)
-            start_bbox = track.frames[min_f]
-            w_start = max(1.0, start_bbox[2] - start_bbox[0])
-            h_start = max(1.0, start_bbox[3] - start_bbox[1])
-            pad_back_box = np.array([
-                max(0.0, start_bbox[0] - w_start * 0.05),
-                max(0.0, start_bbox[1] - h_start * 0.05),
-                min(float(img_w), start_bbox[2] + w_start * 0.05),
-                min(float(img_h), start_bbox[3] + h_start * 0.05)
-            ], dtype=np.float32)
-            for pad_i in range(1, active_pad_back + 1):
-                target_f = min_f - pad_i
-                if 0 <= target_f < total_frames:
-                    frame_map[target_f].append(_tag_bbox(pad_back_box))
+            # Receding vehicle continuation (e.g. cars driving away into distance):
+            # Once recognized as a plate, if the vehicle drives into the distance and shrinks,
+            # continue tracking smoothly until it becomes tiny (< 8px) or leaves the screen,
+            # preventing mosaic drop-out as the vehicle moves away.
+            is_receding, scale_rate, rec_vx, rec_vy = track.is_receding()
+            if is_receding and not is_exiting:
+                curr_box = track.frames[max_f].copy()
+                for rec_step in range(1, 181):
+                    target_f = max_f + rec_step
+                    if target_f >= total_frames:
+                        break
+                    cx = (curr_box[0] + curr_box[2]) / 2.0 + rec_vx
+                    cy = (curr_box[1] + curr_box[3]) / 2.0 + rec_vy
+                    nw = max(4.0, (curr_box[2] - curr_box[0]) * scale_rate)
+                    nh = max(4.0, (curr_box[3] - curr_box[1]) * scale_rate)
+                    curr_box = np.array([cx - nw / 2.0, cy - nh / 2.0, cx + nw / 2.0, cy + nh / 2.0], dtype=np.float32)
+                    if nw <= 8.0 or nh <= 6.0 or track.is_fully_out_of_frame(curr_box, img_w, img_h):
+                        break
+                    frame_map[target_f].append(_tag_bbox(curr_box))
 
-            # Apply forward padding (after end): stationary hold with safety margin (no phantom velocity drift)
-            end_bbox = track.frames[max_f]
-            w_end = max(1.0, end_bbox[2] - end_bbox[0])
-            h_end = max(1.0, end_bbox[3] - end_bbox[1])
-            pad_fwd_box = np.array([
-                max(0.0, end_bbox[0] - w_end * 0.05),
-                max(0.0, end_bbox[1] - h_end * 0.05),
-                min(float(img_w), end_bbox[2] + w_end * 0.05),
-                min(float(img_h), end_bbox[3] + h_end * 0.05)
-            ], dtype=np.float32)
-            for pad_i in range(1, active_pad_fwd + 1):
-                target_f = max_f + pad_i
-                if 0 <= target_f < total_frames:
-                    frame_map[target_f].append(_tag_bbox(pad_fwd_box))
+            # Backward/forward padding (extrapolation): Only if padding > 0
+            if self.padding_backward > 0 or self.padding_forward > 0:
+                is_offscreen = track.is_out_of_frame(img_w, img_h)
+                if num_detections == 1:
+                    active_pad_back = min(self.padding_backward, 3)
+                    active_pad_fwd = min(self.padding_forward, 4)
+                elif num_detections == 2:
+                    active_pad_back = min(self.padding_backward, 6)
+                    active_pad_fwd = min(self.padding_forward, 8)
+                else:
+                    active_pad_back = self.padding_backward
+                    active_pad_fwd = self.padding_forward
+
+                # Apply backward padding (before start): stationary hold with safety margin (no phantom velocity drift)
+                if active_pad_back > 0:
+                    start_bbox = track.frames[min_f]
+                    w_start = max(1.0, start_bbox[2] - start_bbox[0])
+                    h_start = max(1.0, start_bbox[3] - start_bbox[1])
+                    pad_back_box = np.array([
+                        max(0.0, start_bbox[0] - w_start * 0.05),
+                        max(0.0, start_bbox[1] - h_start * 0.05),
+                        min(float(img_w), start_bbox[2] + w_start * 0.05),
+                        min(float(img_h), start_bbox[3] + h_start * 0.05)
+                    ], dtype=np.float32)
+                    for pad_i in range(1, active_pad_back + 1):
+                        target_f = min_f - pad_i
+                        if 0 <= target_f < total_frames:
+                            frame_map[target_f].append(_tag_bbox(pad_back_box))
+
+                # Apply forward padding (after end): stationary hold with safety margin (no phantom velocity drift)
+                if active_pad_fwd > 0:
+                    end_bbox = track.frames[max_f]
+                    w_end = max(1.0, end_bbox[2] - end_bbox[0])
+                    h_end = max(1.0, end_bbox[3] - end_bbox[1])
+                    pad_fwd_box = np.array([
+                        max(0.0, end_bbox[0] - w_end * 0.05),
+                        max(0.0, end_bbox[1] - h_end * 0.05),
+                        min(float(img_w), end_bbox[2] + w_end * 0.05),
+                        min(float(img_h), end_bbox[3] + h_end * 0.05)
+                    ], dtype=np.float32)
+                    for pad_i in range(1, active_pad_fwd + 1):
+                        target_f = max_f + pad_i
+                        if 0 <= target_f < total_frames:
+                            frame_map[target_f].append(_tag_bbox(pad_fwd_box))
 
         return frame_map

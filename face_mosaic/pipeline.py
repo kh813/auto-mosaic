@@ -8,7 +8,10 @@ Pass 2: Render blur/mosaic with forward/backward padding and pipe directly to ff
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any, List
 import time
+import os
+import collections
 import gc
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import cv2
 
@@ -189,17 +192,21 @@ class ProcessingPipeline:
         out_width = info.height if needs_swap else info.width
         out_height = info.width if needs_swap else info.height
 
+        min_dets = getattr(self.config.tracking, "min_detections", 3)
+        max_interp = getattr(self.config.tracking, "max_interpolation_gap", 16)
         tracker = FaceTracker(
             iou_threshold=self.config.tracking.iou_threshold,
             max_missing_frames=self.config.tracking.max_missing_frames,
             padding_backward=self.config.tracking.padding_backward,
             padding_forward=self.config.tracking.padding_forward,
+            min_detections=min_dets,
+            max_interpolation_gap=max_interp,
             filters_config=self.config.filters,
             fps=info.fps,
             auto_scale_by_fps=getattr(self.config.tracking, "auto_scale_by_fps", True),
             base_fps=getattr(self.config.tracking, "base_fps", 30.0)
         )
-        if tracker.auto_scale_by_fps and abs(info.fps - tracker.base_fps) > 2.0:
+        if tracker.auto_scale_by_fps and abs(info.fps - tracker.base_fps) > 2.0 and (tracker.padding_backward > 0 or tracker.padding_forward > 0):
             print(
                 f"[FPS-Adaptive Padding] {info.fps:.1f} fps detected: "
                 f"Padding scaled to -{tracker.padding_backward}/+{tracker.padding_forward} frames "
@@ -428,9 +435,48 @@ class ProcessingPipeline:
         mae_samples = []
         delta_e_samples = []
 
+        # Multi-worker Pass 2 Rendering: releases GIL during OpenCV blur/resize/numpy operations.
+        # Spreads frame processing across CPU cores while keeping QSV hardware encoder continuously saturated.
+        num_workers = max(2, min(os.cpu_count() or 4, 8))
+        max_in_flight = num_workers * 2
+        executor = ThreadPoolExecutor(max_workers=num_workers)
+        window = collections.deque()
+
+        def drain_one():
+            nonlocal last_pass2_preview_time
+            f_idx, frame, orig_frame_copy, need_mask, fut = window.popleft()
+            blurred_frame, mask = fut.result()
+            writer.write_frame(blurred_frame)
+
+            # Send preview frame (throttled & downscaled)
+            now = time.time()
+            if preview_callback and (f_idx == 0 or now - last_pass2_preview_time >= 0.15):
+                last_pass2_preview_time = now
+                h, w = blurred_frame.shape[:2]
+                target_w = min(640, w)
+                target_h = max(1, int(h * (target_w / w)))
+                small_blurred = cv2.resize(blurred_frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+                try:
+                    preview_callback(small_blurred, f"Pass 2/2: Mosaic ({f_idx + 1}/{total_frames})")
+                except TypeError:
+                    preview_callback(small_blurred)
+
+            # Sample color difference on 5% of frames
+            if need_mask and mask is not None and orig_frame_copy is not None:
+                diff_metrics = compute_color_difference(orig_frame_copy, blurred_frame, mask)
+                mae_samples.append(diff_metrics["mae"])
+                delta_e_samples.append(diff_metrics["delta_e_approx"])
+
+            if (f_idx + 1) % 1000 == 0:
+                gc.collect()
+
+            if progress_callback:
+                progress_callback("Rendering", f_idx + 1, total_frames, time.time() - pass2_start)
+
         try:
             for f_idx, frame in enumerate(reader2):
                 if cancel_check and cancel_check():
+                    executor.shutdown(wait=False, cancel_futures=True)
                     if temp_out_path.exists():
                         try:
                             temp_out_path.unlink()
@@ -443,35 +489,26 @@ class ProcessingPipeline:
                         "elapsed_seconds": time.time() - start_time
                     }
 
+                sample_interval = max(1, total_frames // 20)
+                need_mask = (f_idx % sample_interval == 0)
                 bboxes = frame_bboxes_map.get(f_idx, [])
-                blurred_frame, mask = self.blurrer.apply_blur(frame, bboxes)
-                writer.write_frame(blurred_frame)
 
-                # Send preview frame (throttled & downscaled)
-                now = time.time()
-                if preview_callback and (f_idx == 0 or now - last_pass2_preview_time >= 0.15):
-                    last_pass2_preview_time = now
-                    h, w = blurred_frame.shape[:2]
-                    target_w = min(640, w)
-                    target_h = max(1, int(h * (target_w / w)))
-                    small_blurred = cv2.resize(blurred_frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-                    try:
-                        preview_callback(small_blurred, f"Pass 2/2: Mosaic ({f_idx + 1}/{total_frames})")
-                    except TypeError:
-                        preview_callback(small_blurred)
+                # Zero-copy optimization: mutates in-place unless original frame is needed for color diff sample
+                orig_frame_copy = frame.copy() if need_mask else None
+                in_place = not need_mask
 
-                # Sample color difference on 5% of frames
-                if f_idx % max(1, total_frames // 20) == 0:
-                    diff_metrics = compute_color_difference(frame, blurred_frame, mask)
-                    mae_samples.append(diff_metrics["mae"])
-                    delta_e_samples.append(diff_metrics["delta_e_approx"])
+                fut = executor.submit(self.blurrer.apply_blur, frame, bboxes, need_mask, in_place)
+                window.append((f_idx, frame, orig_frame_copy, need_mask, fut))
 
-                if (f_idx + 1) % 1000 == 0:
-                    gc.collect()
+                while len(window) >= max_in_flight:
+                    drain_one()
 
-                if progress_callback:
-                    progress_callback("Rendering", f_idx + 1, total_frames, time.time() - pass2_start)
+            # Drain remaining frames in FIFO order
+            while window:
+                drain_one()
+
         finally:
+            executor.shutdown(wait=True)
             reader2.close()
             writer.close()
 

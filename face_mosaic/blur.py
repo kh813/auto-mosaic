@@ -4,9 +4,77 @@ Implements Gaussian blur and Mosaic pixelation with margin expansion
 and round (elliptical/circular) or rectangular shapes.
 """
 
-from typing import List, Tuple
+from typing import List, Tuple, Optional
+import functools
 import numpy as np
 import cv2
+
+@functools.lru_cache(maxsize=512)
+def _generate_feathered_mask_cached(rh: int, rw: int, shape: str) -> np.ndarray:
+    """
+    Generate smooth, soft-feathered gradient alpha mask (0.0 to 1.0).
+    Blends gently into the background to eliminate harsh, conspicuous boundaries.
+    Supports:
+    - "ellipse" / "round" / "circle": soft-feathered ellipse
+    - "rounded_rect" / "round_rect" / "rounded_rectangle": rectangle with rounded corners and softened edges
+    - other shapes: soft feathered rectangle
+    Results are cached in memory (LRU) to eliminate redundant mask synthesis across frames.
+    """
+    if rh <= 0 or rw <= 0:
+        return np.zeros((max(1, rh), max(1, rw)), dtype=np.float32)
+
+    if shape in ("ellipse", "round", "circle"):
+        # Solid core ellipse surrounded by gentle gradient feather
+        ellipse_u8 = np.zeros((rh, rw), dtype=np.uint8)
+        center = (rw // 2, rh // 2)
+        axes = (max(1, int(rw * 0.44)), max(1, int(rh * 0.44)))
+        cv2.ellipse(ellipse_u8, center, axes, 0, 0, 360, 255, -1, lineType=cv2.LINE_AA)
+
+        # Soft feathering via Gaussian blur
+        feather_ksize = max(5, int(min(rh, rw) * 0.22))
+        if feather_ksize % 2 == 0:
+            feather_ksize += 1
+        feathered = cv2.GaussianBlur(ellipse_u8.astype(np.float32) / 255.0, (feather_ksize, feather_ksize), 0)
+        return np.clip(feathered * 1.20, 0.0, 1.0)
+
+    elif shape in ("rounded_rect", "round_rect", "rounded_rectangle"):
+        # Rounded rectangle with feathered/softened edges
+        mask_u8 = np.zeros((rh, rw), dtype=np.uint8)
+        pad = max(1, int(min(rh, rw) * 0.04))
+        radius = max(2, int(min(rh, rw) * 0.18))
+        radius = min(radius, (rh - 2 * pad) // 2, (rw - 2 * pad) // 2)
+
+        x1, y1 = pad, pad
+        x2, y2 = rw - pad, rh - pad
+
+        # Draw central cross rectangles
+        cv2.rectangle(mask_u8, (x1 + radius, y1), (x2 - radius, y2), 255, -1)
+        cv2.rectangle(mask_u8, (x1, y1 + radius), (x2, y2 - radius), 255, -1)
+        # Draw 4 corner circles
+        cv2.circle(mask_u8, (x1 + radius, y1 + radius), radius, 255, -1)
+        cv2.circle(mask_u8, (x2 - radius - 1, y1 + radius), radius, 255, -1)
+        cv2.circle(mask_u8, (x1 + radius, y2 - radius - 1), radius, 255, -1)
+        cv2.circle(mask_u8, (x2 - radius - 1, y2 - radius - 1), radius, 255, -1)
+
+        # Soft edge feathering
+        feather_ksize = max(3, int(min(rh, rw) * 0.12))
+        if feather_ksize % 2 == 0:
+            feather_ksize += 1
+        feathered = cv2.GaussianBlur(mask_u8.astype(np.float32) / 255.0, (feather_ksize, feather_ksize), 0)
+        return np.clip(feathered * 1.15, 0.0, 1.0)
+
+    else:
+        # Soft-edged rectangle
+        rect_u8 = np.zeros((rh, rw), dtype=np.uint8)
+        pad_x = max(1, int(rw * 0.06))
+        pad_y = max(1, int(rh * 0.06))
+        rect_u8[pad_y:max(pad_y + 1, rh - pad_y), pad_x:max(pad_x + 1, rw - pad_x)] = 255
+
+        feather_ksize = max(3, int(min(rh, rw) * 0.14))
+        if feather_ksize % 2 == 0:
+            feather_ksize += 1
+        feathered = cv2.GaussianBlur(rect_u8.astype(np.float32) / 255.0, (feather_ksize, feather_ksize), 0)
+        return np.clip(feathered * 1.15, 0.0, 1.0)
 
 class FaceBlurrer:
     def __init__(
@@ -106,80 +174,33 @@ class FaceBlurrer:
         return blurred
 
     def generate_feathered_mask(self, rh: int, rw: int, shape: str) -> np.ndarray:
-        """
-        Generate smooth, soft-feathered gradient alpha mask (0.0 to 1.0).
-        Blends gently into the background to eliminate harsh, conspicuous boundaries.
-        Supports:
-        - "ellipse" / "round" / "circle": soft-feathered ellipse
-        - "rounded_rect" / "round_rect" / "rounded_rectangle": rectangle with rounded corners and softened edges
-        - other shapes: soft feathered rectangle
-        """
-        if rh <= 0 or rw <= 0:
-            return np.zeros((max(1, rh), max(1, rw)), dtype=np.float32)
+        return _generate_feathered_mask_cached(rh, rw, shape)
 
-        if shape in ("ellipse", "round", "circle"):
-            # Solid core ellipse surrounded by gentle gradient feather
-            ellipse_u8 = np.zeros((rh, rw), dtype=np.uint8)
-            center = (rw // 2, rh // 2)
-            axes = (max(1, int(rw * 0.44)), max(1, int(rh * 0.44)))
-            cv2.ellipse(ellipse_u8, center, axes, 0, 0, 360, 255, -1, lineType=cv2.LINE_AA)
-
-            # Soft feathering via Gaussian blur
-            feather_ksize = max(5, int(min(rh, rw) * 0.22))
-            if feather_ksize % 2 == 0:
-                feather_ksize += 1
-            feathered = cv2.GaussianBlur(ellipse_u8.astype(np.float32) / 255.0, (feather_ksize, feather_ksize), 0)
-            return np.clip(feathered * 1.20, 0.0, 1.0)
-
-        elif shape in ("rounded_rect", "round_rect", "rounded_rectangle"):
-            # Rounded rectangle (角を少し丸めた長方形) with feathered/softened edges
-            mask_u8 = np.zeros((rh, rw), dtype=np.uint8)
-            pad = max(1, int(min(rh, rw) * 0.04))
-            radius = max(2, int(min(rh, rw) * 0.18))
-            radius = min(radius, (rh - 2 * pad) // 2, (rw - 2 * pad) // 2)
-
-            x1, y1 = pad, pad
-            x2, y2 = rw - pad, rh - pad
-
-            # Draw central cross rectangles
-            cv2.rectangle(mask_u8, (x1 + radius, y1), (x2 - radius, y2), 255, -1)
-            cv2.rectangle(mask_u8, (x1, y1 + radius), (x2, y2 - radius), 255, -1)
-            # Draw 4 corner circles
-            cv2.circle(mask_u8, (x1 + radius, y1 + radius), radius, 255, -1)
-            cv2.circle(mask_u8, (x2 - radius - 1, y1 + radius), radius, 255, -1)
-            cv2.circle(mask_u8, (x1 + radius, y2 - radius - 1), radius, 255, -1)
-            cv2.circle(mask_u8, (x2 - radius - 1, y2 - radius - 1), radius, 255, -1)
-
-            # Soft edge feathering (縁のぼかしを少し緩くする)
-            feather_ksize = max(3, int(min(rh, rw) * 0.12))
-            if feather_ksize % 2 == 0:
-                feather_ksize += 1
-            feathered = cv2.GaussianBlur(mask_u8.astype(np.float32) / 255.0, (feather_ksize, feather_ksize), 0)
-            return np.clip(feathered * 1.15, 0.0, 1.0)
-
-        else:
-            # Soft-edged rectangle
-            rect_u8 = np.zeros((rh, rw), dtype=np.uint8)
-            pad_x = max(1, int(rw * 0.06))
-            pad_y = max(1, int(rh * 0.06))
-            rect_u8[pad_y:max(pad_y + 1, rh - pad_y), pad_x:max(pad_x + 1, rw - pad_x)] = 255
-
-            feather_ksize = max(3, int(min(rh, rw) * 0.14))
-            if feather_ksize % 2 == 0:
-                feather_ksize += 1
-            feathered = cv2.GaussianBlur(rect_u8.astype(np.float32) / 255.0, (feather_ksize, feather_ksize), 0)
-            return np.clip(feathered * 1.15, 0.0, 1.0)
-
-    def apply_blur(self, frame: np.ndarray, bboxes: List[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+    def apply_blur(
+        self,
+        frame: np.ndarray,
+        bboxes: List[np.ndarray],
+        need_mask: bool = True,
+        in_place: bool = False
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         """
         Apply blur/mosaic to frame at specified bboxes using feathered soft-edge blending.
+        Args:
+            frame: Input video frame (BGR24 uint8).
+            bboxes: List of bounding boxes to blur.
+            need_mask: If True, computes binary/feathered uint8 mask for color metric calculation.
+            in_place: If True, mutates input frame in-place to avoid 25MB buffer copying on 4K frames.
         Returns:
             (processed_frame, mask)
-            where mask is a uint8 binary image (255 where blurred, 0 elsewhere).
+            where mask is a uint8 binary image (255 where blurred, 0 elsewhere) or None if need_mask=False.
         """
-        out_frame = frame.copy()
+        if not bboxes:
+            mask = np.zeros(frame.shape[:2], dtype=np.uint8) if need_mask else None
+            return frame, mask
+
+        out_frame = frame if in_place else frame.copy()
         h, w = frame.shape[:2]
-        mask = np.zeros((h, w), dtype=np.uint8)
+        mask = np.zeros((h, w), dtype=np.uint8) if need_mask else None
 
         for bbox in bboxes:
             is_plate = len(bbox) >= 5 and float(bbox[4]) == 1.0
@@ -208,15 +229,18 @@ class FaceBlurrer:
                 alpha_2d = self.generate_feathered_mask(rh, rw, active_shape)
                 alpha = alpha_2d[:, :, None]
 
-                # Blend softly with original video frame
-                blended = (blurred_roi.astype(np.float32) * alpha + roi.astype(np.float32) * (1.0 - alpha))
+                # Fast vectorized alpha blend: roi + (blurred_roi - roi) * alpha (50% fewer multiplications)
+                roi_f = roi.astype(np.float32)
+                blended = roi_f + (blurred_roi.astype(np.float32) - roi_f) * alpha
                 out_frame[y1:y2, x1:x2] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
 
                 # Mask tracking (scale to uint8)
-                mask_roi = (alpha_2d * 255.0).astype(np.uint8)
-                mask[y1:y2, x1:x2] = np.maximum(mask[y1:y2, x1:x2], mask_roi)
+                if mask is not None:
+                    mask_roi = (alpha_2d * 255.0).astype(np.uint8)
+                    mask[y1:y2, x1:x2] = np.maximum(mask[y1:y2, x1:x2], mask_roi)
             else:
                 out_frame[y1:y2, x1:x2] = blurred_roi
-                mask[y1:y2, x1:x2] = 255
+                if mask is not None:
+                    mask[y1:y2, x1:x2] = 255
 
         return out_frame, mask

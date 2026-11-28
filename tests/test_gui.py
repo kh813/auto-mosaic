@@ -23,8 +23,8 @@ def test_gui_window_initialization(qapp):
     window = MainWindow()
     assert window.windowTitle() == "auto-mosaic: Automated Face & License Plate Blur Tool"
     assert window.combo_model.count() >= 3
-    assert window.spin_pad_back.value() == 12
-    assert window.spin_pad_fwd.value() == 24
+    assert window.spin_pad_back.value() == 0
+    assert window.spin_pad_fwd.value() == 0
     assert window.combo_codec.currentData() == "auto"
     assert window.spin_crf.value() == 23
     assert window.combo_crf_preset.currentText() == "標準 (23 - 推奨)"
