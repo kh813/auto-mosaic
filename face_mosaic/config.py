@@ -89,6 +89,14 @@ class OutputConfig:
 
 
 @dataclass
+class AnalysisLogConfig:
+    enabled: bool = False                  # Disabled by default to avoid overhead
+    output_dir: str = ""                   # Empty -> <project>/logs/analysis
+    near_miss_min_conf: float = 0.25       # Lower bound for logging near-miss candidates below conf_threshold
+    log_frames_without_events: bool = False  # Keep files compact by omitting frames with zero events
+
+
+@dataclass
 class AppConfig:
     target: str = "faces"  # Options: "faces", "plates", "both"
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -97,6 +105,7 @@ class AppConfig:
     blur: BlurConfig = field(default_factory=BlurConfig)
     filters: FiltersConfig = field(default_factory=FiltersConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
+    analysis_log: AnalysisLogConfig = field(default_factory=AnalysisLogConfig)
 
     @property
     def detect_faces(self) -> bool:
@@ -152,6 +161,11 @@ class AppConfig:
 
         if "output" in data and isinstance(data["output"], dict):
             cfg.output = OutputConfig(**{k: v for k, v in data["output"].items() if hasattr(OutputConfig, k)})
+
+        if "analysis_log" in data and isinstance(data["analysis_log"], dict):
+            cfg.analysis_log = AnalysisLogConfig(
+                **{k: v for k, v in data["analysis_log"].items() if hasattr(AnalysisLogConfig, k)}
+            )
 
         return cfg
 

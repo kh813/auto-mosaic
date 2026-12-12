@@ -210,11 +210,17 @@ class SCRFDDetector(BaseFaceDetector):
 
         return keep
 
-    def detect(self, img: np.ndarray, orig_shape: Optional[Tuple[int, int]] = None) -> List[FaceDetection]:
+    def detect(
+        self,
+        img: np.ndarray,
+        orig_shape: Optional[Tuple[int, int]] = None,
+        min_conf_override: Optional[float] = None
+    ) -> List[FaceDetection]:
         """
         Run inference on image (BGR).
         Returns list of FaceDetection objects with coordinates scaled back to original image size.
         """
+        effective_conf = self.conf_threshold if min_conf_override is None else min(self.conf_threshold, float(min_conf_override))
         h, w = img.shape[:2]
         orig_h, orig_w = orig_shape if orig_shape is not None else (h, w)
         input_w, input_h = self.input_size
@@ -271,7 +277,7 @@ class SCRFDDetector(BaseFaceDetector):
                 anchor_centers = np.stack([anchor_centers] * self._num_anchors, axis=1).reshape((-1, 2))
 
             # Filter by confidence threshold
-            pos_inds = np.where(scores >= self.conf_threshold)[0]
+            pos_inds = np.where(scores >= effective_conf)[0]
             if len(pos_inds) > 0:
                 bboxes = self._distance2bbox(anchor_centers[pos_inds], bbox_preds[pos_inds])
                 scores_list.append(scores[pos_inds])

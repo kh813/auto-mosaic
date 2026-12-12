@@ -374,6 +374,8 @@ class ProcessingWorker(QThread):
                             f"✓ Finished: {video_path.name} in {res['elapsed_seconds']:.1f}s "
                             f"({res['processing_fps']:.1f} fps{accel_info})"
                         )
+                        if res.get("analysis_log"):
+                            self.log_signal.emit(f"📝 Analysis Log: {res['analysis_log']}")
                 except Exception as e:
                     tb = traceback.format_exc()
                     item.status = "Error"
@@ -531,6 +533,10 @@ class MainWindow(QMainWindow):
         act_check_update = QAction("🔄 Check for Updates...", self)
         act_check_update.triggered.connect(lambda: self._check_for_updates_ui(manual=True))
         help_menu.addAction(act_check_update)
+
+        act_open_analysis_logs = QAction("📊 Open Analysis Logs Folder...", self)
+        act_open_analysis_logs.triggered.connect(self._open_analysis_log_folder)
+        help_menu.addAction(act_open_analysis_logs)
 
         help_menu.addSeparator()
 
@@ -1021,6 +1027,20 @@ class MainWindow(QMainWindow):
         self.chk_append_params = QCheckBox("パラメータを付与")
         self.chk_append_params.setChecked(False)
         grid.addWidget(self.chk_append_params, 8, 3)
+
+        # ---- Row 9: Analysis Trace Log (spans cols 1..3) ----
+        grid.addLayout(_label_with_info(
+            "Analysis Log:",
+            "<b>アルゴリズム改善用 解析トレースログ (デフォルトOFF)</b><br>"
+            "チェックを入れると、動画ごとの検出・ニアミス候補・トラッキング紐付け・<br>"
+            "各フィルタ（肌色・動物・イラスト等）の生スコアと判断理由をJSON形式で保存します。<br><br>"
+            "<b>保存先:</b> <code>logs/analysis/&lt;動画名&gt;_&lt;日時&gt;_analysis.json</code><br>"
+            "※ 顔画像は保存されません（座標と数値のみ）。通常利用時はOFFのままで負荷ゼロです。"
+        ), 9, 0)
+
+        self.chk_analysis_log = QCheckBox("解析ログを保存 (詳細・アルゴリズム改善用)")
+        self.chk_analysis_log.setChecked(False)
+        grid.addWidget(self.chk_analysis_log, 9, 1, 1, 3)
 
         right_layout.addWidget(param_group)
 
@@ -1791,6 +1811,7 @@ class MainWindow(QMainWindow):
                 cfg.output.bit_depth = "auto"
 
             cfg.output.append_params_to_filename = self.chk_append_params.isChecked()
+            cfg.analysis_log.enabled = self.chk_analysis_log.isChecked()
 
             self.btn_start.setText("⏹ Stop Processing")
             self.btn_start.setStyleSheet("font-size: 14px; font-weight: bold; height: 38px; background-color: #FF3B30; color: white; border-radius: 6px;")
@@ -1893,6 +1914,11 @@ class MainWindow(QMainWindow):
         if not log_file.exists():
             log_file.touch()
         self._open_path(str(log_file))
+
+    def _open_analysis_log_folder(self):
+        analysis_dir = Path(__file__).resolve().parent.parent.parent / "logs" / "analysis"
+        analysis_dir.mkdir(parents=True, exist_ok=True)
+        self._open_path(str(analysis_dir))
 
     def _show_disclaimer(self):
         title = "利用規約・免責事項 (Disclaimer & License)"
