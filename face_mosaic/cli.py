@@ -208,6 +208,17 @@ def main():
         help="Disable automatic illustration / anime face exclusion"
     )
     parser.add_argument(
+        "--analysis-log",
+        action="store_true",
+        help="Save detailed JSON analysis trace log (detections, near-misses, tracking, filter scores) for debugging (default: off)"
+    )
+    parser.add_argument(
+        "--analysis-log-dir",
+        type=str,
+        default=None,
+        help="Directory to save analysis trace JSON logs (default: logs/analysis/)"
+    )
+    parser.add_argument(
         "--no-recursive",
         action="store_true",
         help="Disable recursive search in directories"
@@ -317,6 +328,11 @@ def main():
         config.blur.shape = args.shape
     if args.no_illustration_filter:
         config.filters.illustration_filter.enabled = False
+    if args.analysis_log:
+        config.analysis_log.enabled = True
+    if args.analysis_log_dir:
+        config.analysis_log.enabled = True
+        config.analysis_log.output_dir = args.analysis_log_dir
 
     # Folder Watch Mode
     if args.watch:
@@ -396,6 +412,8 @@ def main():
         print("\nSuccessful files:")
         for s in success_list:
             print(f"  ✓ {Path(s['input']).name} -> {Path(s['output']).name} ({s['elapsed_seconds']:.1f}s, {s['processing_fps']:.1f} fps)")
+            if s.get("analysis_log"):
+                print(f"    📝 Analysis Log: {s['analysis_log']}")
 
     if failed_list:
         print("\nFailed files:")

@@ -3,7 +3,7 @@ Tracklet association, temporal smoothing, track-level filtering,
 and bidirectional frame padding (forward/backward blur extension).
 """
 
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Any, TYPE_CHECKING
 import numpy as np
 import cv2
 
@@ -13,6 +13,9 @@ from .filters.animal_classifier import AnimalClassifier
 from .filters.static_photo import StaticPhotoFilter
 from .filters.illustration import IllustrationFilter
 from .config import FiltersConfig
+
+if TYPE_CHECKING:
+    from .analysis_logger import AnalysisLogger
 
 def compute_iou(box1: np.ndarray, box2: np.ndarray) -> float:
     x1 = max(box1[0], box2[0])
@@ -295,13 +298,15 @@ class FaceTracker:
         filters_config: Optional[FiltersConfig] = None,
         fps: Optional[float] = None,
         auto_scale_by_fps: bool = True,
-        base_fps: float = 30.0
+        base_fps: float = 30.0,
+        analysis_logger: Optional["AnalysisLogger"] = None
     ):
         self.iou_threshold = iou_threshold
         self.base_fps = base_fps
         self.video_fps = fps or base_fps
         self.auto_scale_by_fps = auto_scale_by_fps
         self.min_detections = max(1, int(min_detections))
+        self.analysis_logger = analysis_logger
 
         # Automatically adapt padding & missing frames according to video FPS
         # (e.g. 60fps = 2x frames, 120fps = 4x frames, 240fps = 8x frames)
@@ -377,17 +382,31 @@ class FaceTracker:
         """
         matched_tracks = set()
         matched_dets = set()
+        logger = self.analysis_logger
+        matched_log: List[Dict[str, Any]] = []
+        created_log: List[Dict[str, Any]] = []
+        retired_log: List[Dict[str, Any]] = []
 
         if self.active_tracks and detections:
             # Build match matrix using dual anchors:
             # Anchor 1: predicted bbox (with velocity extrapolation for moving subjects)
             # Anchor 2: latest observed bbox (classic legacy anchor, robust against turns, stops, and initial acceleration)
             ious = np.zeros((len(self.active_tracks), len(detections)), dtype=np.float32)
+            score_pred_mat = np.zeros_like(ious) if logger is not None else None
+            score_latest_mat = np.zeros_like(ious) if logger is not None else None
+            pred_boxes: List[np.ndarray] = []
+            dts: List[int] = []
+            velocities: List[np.ndarray] = []
+
             for t_idx, track in enumerate(self.active_tracks):
                 is_plate = (getattr(track, "label", "face") == "plate")
                 pred_box = track.predict_bbox(frame_idx)
                 latest_box = track.latest_bbox
                 dt = max(1, frame_idx - track.last_frame)
+                if logger is not None:
+                    pred_boxes.append(pred_box)
+                    dts.append(dt)
+                    velocities.append(track.get_velocity())
                 for d_idx, det in enumerate(detections):
                     det_label = getattr(det, "label", "face")
                     if det_label != track.label:
@@ -408,6 +427,9 @@ class FaceTracker:
                                     break
 
                     ious[t_idx, d_idx] = best_score
+                    if logger is not None:
+                        score_pred_mat[t_idx, d_idx] = score_pred
+                        score_latest_mat[t_idx, d_idx] = score_latest
 
             # Greedy matching
             while True:
@@ -423,6 +445,18 @@ class FaceTracker:
                 det_label = getattr(det, "label", "face")
                 need_crop = (det_label != "plate") or self.filters_config.static_photo_filter.enabled
                 crop = self.extract_crop(frame, det.bbox, orig_shape=orig_shape) if need_crop else None
+                if logger is not None:
+                    matched_log.append({
+                        "track_id": self.active_tracks[t_idx].track_id,
+                        "det_idx": int(d_idx),
+                        "match_score": round(float(max_iou), 4),
+                        "score_pred": round(float(score_pred_mat[t_idx, d_idx]), 4),
+                        "score_latest": round(float(score_latest_mat[t_idx, d_idx]), 4),
+                        "dt": int(dts[t_idx]),
+                        "pred_bbox": [round(float(c), 1) for c in pred_boxes[t_idx]],
+                        "det_bbox": [round(float(c), 1) for c in det.bbox],
+                        "velocity": [round(float(v), 2) for v in velocities[t_idx]],
+                    })
                 self.active_tracks[t_idx].add_detection(frame_idx, det, crop)
                 matched_tracks.add(t_idx)
                 matched_dets.add(d_idx)
@@ -436,6 +470,14 @@ class FaceTracker:
                 need_crop = (det_label != "plate") or self.filters_config.static_photo_filter.enabled
                 crop = self.extract_crop(frame, det.bbox, orig_shape=orig_shape) if need_crop else None
                 track = Tracklet(self.next_track_id, frame_idx, det, crop)
+                if logger is not None:
+                    created_log.append({
+                        "track_id": track.track_id,
+                        "det_idx": int(d_idx),
+                        "label": det_label,
+                        "bbox": [round(float(c), 1) for c in det.bbox],
+                        "score": round(float(det.score), 4),
+                    })
                 self.next_track_id += 1
                 self.active_tracks.append(track)
 
@@ -451,15 +493,32 @@ class FaceTracker:
             if track.is_out_of_frame(frame_w, frame_h):
                 if missing > max(3, int(self.max_missing_frames * 0.3)):
                     self.finished_tracks.append(track)
+                    if logger is not None:
+                        retired_log.append({
+                            "track_id": track.track_id,
+                            "last_frame": track.last_frame,
+                            "missing_frames": int(missing),
+                            "reason": "out_of_frame",
+                        })
                 else:
                     still_active.append(track)
             else:
                 # Retire track after max_missing_frames so it never lingers as a zombie
                 if missing > self.max_missing_frames:
                     self.finished_tracks.append(track)
+                    if logger is not None:
+                        retired_log.append({
+                            "track_id": track.track_id,
+                            "last_frame": track.last_frame,
+                            "missing_frames": int(missing),
+                            "reason": "max_missing_frames",
+                        })
                 else:
                     still_active.append(track)
         self.active_tracks = still_active
+
+        if logger is not None:
+            logger.log_tracking_step(frame_idx, matched_log, created_log, retired_log)
 
     def finish(self):
         """Called when video ends to finalize remaining active tracks."""
@@ -537,6 +596,145 @@ class FaceTracker:
         track.crops.clear()
         return True
 
+    def _evaluate_track_validity_detailed(
+        self,
+        track: Tracklet,
+        img_w: int = 1920,
+        img_h: int = 1080
+    ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
+        """
+        Evaluate track validity with full diagnostic metrics for every active filter.
+        Matches evaluate_track_validity() decision order exactly while collecting raw scores.
+        """
+        details: Dict[str, Any] = {}
+        reject_reason: Optional[str] = None
+
+        # 1. Exclusion masks check
+        if self.filters_config.exclusion_masks:
+            all_bboxes = list(track.frames.values())
+            avg_center_x = float(np.mean([(b[0] + b[2]) / 2.0 for b in all_bboxes]) / img_w) if img_w > 0 else 0.0
+            avg_center_y = float(np.mean([(b[1] + b[3]) / 2.0 for b in all_bboxes]) / img_h) if img_h > 0 else 0.0
+            matched_mask = None
+            for mask in self.filters_config.exclusion_masks:
+                if len(mask) == 4:
+                    mx1, my1, mx2, my2 = mask
+                    if mx1 <= avg_center_x <= mx2 and my1 <= avg_center_y <= my2:
+                        matched_mask = list(mask)
+                        break
+            passed_mask = matched_mask is None
+            details["exclusion_mask"] = {
+                "enabled": True,
+                "avg_center_norm": [round(avg_center_x, 4), round(avg_center_y, 4)],
+                "matched_mask": matched_mask,
+                "passed": passed_mask,
+            }
+            if not passed_mask and reject_reason is None:
+                reject_reason = "exclusion_mask"
+        else:
+            details["exclusion_mask"] = {"enabled": False, "passed": True}
+
+        # License plate tracks bypass human face-specific filters
+        if getattr(track, "label", "face") == "plate":
+            details["bypassed_face_filters"] = True
+            track.crops.clear()
+            return (reject_reason is None), reject_reason, details
+
+        # 2. Skin color filter
+        if self.filters_config.skin_color_filter.enabled and track.crops:
+            valid_crops = [c for c in track.crops if c is not None and np.any(c > 0)]
+            if valid_crops:
+                skin_valid_votes = []
+                skin_ratios = []
+                for crop in valid_crops[::max(1, len(valid_crops) // 5)]:
+                    is_skin, ratio = self.skin_filter.is_skin_tone(crop)
+                    skin_valid_votes.append(bool(is_skin))
+                    skin_ratios.append(round(float(ratio), 4))
+                passed_skin = not (skin_valid_votes and not any(skin_valid_votes))
+                details["skin_color"] = {
+                    "enabled": True,
+                    "min_skin_ratio": self.filters_config.skin_color_filter.min_skin_ratio,
+                    "sample_ratios": skin_ratios,
+                    "votes": skin_valid_votes,
+                    "passed": passed_skin,
+                }
+                if not passed_skin and reject_reason is None:
+                    reject_reason = "skin_color_filter"
+            else:
+                details["skin_color"] = {"enabled": True, "skipped_reason": "no_non_zero_crops", "passed": True}
+        else:
+            details["skin_color"] = {"enabled": bool(self.filters_config.skin_color_filter.enabled), "passed": True}
+
+        # 3. Animal filter
+        if self.filters_config.animal_filter.enabled and track.crops:
+            human_votes = []
+            animal_samples = []
+            num_samples = min(len(track.crops), 5)
+            sample_indices = np.linspace(0, len(track.crops) - 1, num_samples, dtype=int)
+            sample_frames = list(track.frames.keys())
+            for idx in sample_indices:
+                f = sample_frames[min(idx, len(sample_frames) - 1)]
+                lm = track.landmarks.get(f)
+                crop = track.crops[idx]
+                sample_info = self.animal_filter.evaluate_detailed(crop, lm)
+                sample_info["frame"] = int(f)
+                human_votes.append(bool(sample_info["is_human"]))
+                animal_samples.append(sample_info)
+            passed_animal = not (human_votes and not any(human_votes))
+            details["animal"] = {
+                "enabled": True,
+                "human_prob_threshold": self.filters_config.animal_filter.human_prob_threshold,
+                "samples": animal_samples,
+                "votes": human_votes,
+                "passed": passed_animal,
+            }
+            if not passed_animal and reject_reason is None:
+                reject_reason = "animal_filter"
+        else:
+            details["animal"] = {"enabled": bool(self.filters_config.animal_filter.enabled), "passed": True}
+
+        # 4. Illustration / drawing filter
+        if self.filters_config.illustration_filter.enabled and track.crops:
+            valid_crops = [c for c in track.crops if c is not None and np.any(c > 0)]
+            if valid_crops:
+                human_votes = []
+                illus_samples = []
+                for crop in valid_crops[::max(1, len(valid_crops) // 5)]:
+                    sample_info = self.illustration_filter.evaluate_detailed(crop)
+                    human_votes.append(bool(sample_info["is_human"]))
+                    illus_samples.append(sample_info)
+                passed_illus = not (human_votes and not any(human_votes))
+                details["illustration"] = {
+                    "enabled": True,
+                    "flatness_threshold": self.filters_config.illustration_filter.flatness_threshold,
+                    "min_crop_size": self.filters_config.illustration_filter.min_crop_size,
+                    "samples": illus_samples,
+                    "votes": human_votes,
+                    "passed": passed_illus,
+                }
+                if not passed_illus and reject_reason is None:
+                    reject_reason = "illustration_filter"
+            else:
+                details["illustration"] = {"enabled": True, "skipped_reason": "no_non_zero_crops", "passed": True}
+        else:
+            details["illustration"] = {"enabled": bool(self.filters_config.illustration_filter.enabled), "passed": True}
+
+        # 5. Static photo filter
+        if self.filters_config.static_photo_filter.enabled and track.crops:
+            static_info = self.static_filter.evaluate_detailed(track.crops)
+            passed_static = not bool(static_info["is_static"])
+            details["static_photo"] = {
+                "enabled": True,
+                **static_info,
+                "passed": passed_static,
+            }
+            if not passed_static and reject_reason is None:
+                reject_reason = "static_photo_filter"
+        else:
+            details["static_photo"] = {"enabled": bool(self.filters_config.static_photo_filter.enabled), "passed": True}
+
+        track.crops.clear()
+        return (reject_reason is None), reject_reason, details
+
     def get_frame_bboxes_map(self, total_frames: int, img_w: int, img_h: int) -> Dict[int, List[np.ndarray]]:
         """
         Build frame_idx -> list of [x1, y1, x2, y2] bounding boxes across all frames,
@@ -548,18 +746,54 @@ class FaceTracker:
         self.finish()
         
         frame_map: Dict[int, List[np.ndarray]] = {i: [] for i in range(total_frames)}
+        logger = self.analysis_logger
 
         for track in self.finished_tracks:
+            detected_frames = sorted(track.frames.keys())
+            is_offscreen = track.is_out_of_frame(img_w, img_h) if detected_frames else False
+
             # Check track-level validity
-            if not self.evaluate_track_validity(track, img_w, img_h):
+            if logger is not None:
+                is_valid, reject_reason, filter_details = self._evaluate_track_validity_detailed(track, img_w, img_h)
+            else:
+                is_valid = self.evaluate_track_validity(track, img_w, img_h)
+                reject_reason = None
+                filter_details = {}
+
+            if not is_valid:
+                if logger is not None and detected_frames:
+                    logger.log_track_evaluation(
+                        track_id=track.track_id,
+                        label=getattr(track, "label", "face"),
+                        detected_frames=detected_frames,
+                        scores=[track.scores[f] for f in detected_frames],
+                        bboxes=[track.frames[f] for f in detected_frames],
+                        is_out_of_frame=is_offscreen,
+                        accepted=False,
+                        reject_reason=reject_reason,
+                        filter_details=filter_details,
+                        applied_ranges=None,
+                    )
                 continue
 
-            detected_frames = sorted(track.frames.keys())
             if not detected_frames:
                 continue
 
             # Filter out short transient tracks (e.g. fewer than min_detections) to eliminate 1-2 frame false positives
             if len(detected_frames) < self.min_detections:
+                if logger is not None:
+                    logger.log_track_evaluation(
+                        track_id=track.track_id,
+                        label=getattr(track, "label", "face"),
+                        detected_frames=detected_frames,
+                        scores=[track.scores[f] for f in detected_frames],
+                        bboxes=[track.frames[f] for f in detected_frames],
+                        is_out_of_frame=is_offscreen,
+                        accepted=False,
+                        reject_reason="min_detections",
+                        filter_details=filter_details,
+                        applied_ranges=None,
+                    )
                 continue
 
             min_f = detected_frames[0]
@@ -574,6 +808,7 @@ class FaceTracker:
 
             # Interpolate inside the track duration between actual detections
             # Only interpolate gaps that do not exceed max_interpolation_gap
+            interpolated_frames: List[int] = []
             for f in range(min_f, max_f + 1):
                 if 0 <= f < total_frames:
                     if f in track.frames:
@@ -606,12 +841,15 @@ class FaceTracker:
                                     frame_map[f].append(_tag_bbox(b_prev))
                                 else:
                                     frame_map[f].append(_tag_bbox(b_next))
+                            if logger is not None:
+                                interpolated_frames.append(f)
 
             # Exit continuation:
             # If the subject is exiting the screen (partially out or moving outwards near the border),
             # continue placing blur until the bounding box is FULLY outside the screen canvas.
             # This ensures faces and plates never lose mosaic while partially visible at frame borders.
             is_exiting, exit_vel = track.is_exiting_screen(img_w, img_h)
+            exit_applied: List[int] = []
             if is_exiting:
                 curr_box = track.frames[max_f].copy()
                 for exit_step in range(1, 121):
@@ -623,12 +861,15 @@ class FaceTracker:
                     if track.is_fully_out_of_frame(curr_box, img_w, img_h):
                         break
                     frame_map[target_f].append(_tag_bbox(curr_box))
+                    if logger is not None:
+                        exit_applied.append(target_f)
 
             # Receding vehicle continuation (e.g. cars driving away into distance):
             # Once recognized as a plate, if the vehicle drives into the distance and shrinks,
             # continue tracking smoothly until it becomes tiny (< 8px) or leaves the screen,
             # preventing mosaic drop-out as the vehicle moves away.
             is_receding, scale_rate, rec_vx, rec_vy = track.is_receding()
+            receding_applied: List[int] = []
             if is_receding and not is_exiting:
                 curr_box = track.frames[max_f].copy()
                 for rec_step in range(1, 181):
@@ -643,10 +884,13 @@ class FaceTracker:
                     if nw <= 8.0 or nh <= 6.0 or track.is_fully_out_of_frame(curr_box, img_w, img_h):
                         break
                     frame_map[target_f].append(_tag_bbox(curr_box))
+                    if logger is not None:
+                        receding_applied.append(target_f)
 
             # Backward/forward padding (extrapolation): Only if padding > 0
+            pad_back_applied: List[int] = []
+            pad_fwd_applied: List[int] = []
             if self.padding_backward > 0 or self.padding_forward > 0:
-                is_offscreen = track.is_out_of_frame(img_w, img_h)
                 if num_detections == 1:
                     active_pad_back = min(self.padding_backward, 3)
                     active_pad_fwd = min(self.padding_forward, 4)
@@ -672,6 +916,8 @@ class FaceTracker:
                         target_f = min_f - pad_i
                         if 0 <= target_f < total_frames:
                             frame_map[target_f].append(_tag_bbox(pad_back_box))
+                            if logger is not None:
+                                pad_back_applied.append(target_f)
 
                 # Apply forward padding (after end): stationary hold with safety margin (no phantom velocity drift)
                 if active_pad_fwd > 0:
@@ -688,5 +934,39 @@ class FaceTracker:
                         target_f = max_f + pad_i
                         if 0 <= target_f < total_frames:
                             frame_map[target_f].append(_tag_bbox(pad_fwd_box))
+                            if logger is not None:
+                                pad_fwd_applied.append(target_f)
+
+            if logger is not None:
+                # Compress contiguous interpolated frame indices into [start, end] gaps
+                gaps: List[List[int]] = []
+                for gf in interpolated_frames:
+                    if gaps and gf == gaps[-1][1] + 1:
+                        gaps[-1][1] = gf
+                    else:
+                        gaps.append([gf, gf])
+                applied_ranges = {
+                    "detected_frames_count": num_detections,
+                    "interpolated_frames_count": len(interpolated_frames),
+                    "interpolated_gaps": gaps,
+                    "exit_continuation_frames": len(exit_applied),
+                    "receding_continuation_frames": len(receding_applied),
+                    "padding_backward_frames": len(pad_back_applied),
+                    "padding_backward_range": [min(pad_back_applied), max(pad_back_applied)] if pad_back_applied else None,
+                    "padding_forward_frames": len(pad_fwd_applied),
+                    "padding_forward_range": [min(pad_fwd_applied), max(pad_fwd_applied)] if pad_fwd_applied else None,
+                }
+                logger.log_track_evaluation(
+                    track_id=track.track_id,
+                    label=getattr(track, "label", "face"),
+                    detected_frames=detected_frames,
+                    scores=[track.scores[f] for f in detected_frames],
+                    bboxes=[track.frames[f] for f in detected_frames],
+                    is_out_of_frame=is_offscreen,
+                    accepted=True,
+                    reject_reason=None,
+                    filter_details=filter_details,
+                    applied_ranges=applied_ranges,
+                )
 
         return frame_map

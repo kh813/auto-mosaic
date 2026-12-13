@@ -7,7 +7,7 @@ Windows DirectML, NVIDIA CUDA, and multi-threaded CPU).
 
 import os
 from pathlib import Path
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Optional, Dict, Any
 import numpy as np
 import cv2
 import onnxruntime as ort
@@ -128,13 +128,21 @@ class LicensePlateDetector(BaseFaceDetector):
 
         return keep
 
-    def detect(self, img: np.ndarray, orig_shape: Optional[Tuple[int, int]] = None) -> List[FaceDetection]:
+    def detect(
+        self,
+        img: np.ndarray,
+        orig_shape: Optional[Tuple[int, int]] = None,
+        min_conf_override: Optional[float] = None,
+        rejected_out: Optional[List[Dict[str, Any]]] = None
+    ) -> List[FaceDetection]:
         """
         Run license plate detection inference on image (BGR).
         Returns list of FaceDetection(label="plate") objects with coordinates scaled back to orig_shape.
         """
         if img is None or img.size == 0:
             return []
+
+        effective_conf = self.conf_threshold if min_conf_override is None else min(self.conf_threshold, float(min_conf_override))
 
         h, w = img.shape[:2]
         orig_h, orig_w = orig_shape if orig_shape is not None else (h, w)
@@ -189,7 +197,7 @@ class LicensePlateDetector(BaseFaceDetector):
         else:
             scores = np.max(pred[:, 4:], axis=1)
 
-        pos_inds = np.where(scores >= self.conf_threshold)[0]
+        pos_inds = np.where(scores >= effective_conf)[0]
         if len(pos_inds) == 0:
             return []
 
@@ -215,9 +223,21 @@ class LicensePlateDetector(BaseFaceDetector):
         results = []
         for i in keep:
             b = bboxes[i]
+            sc = float(scores[i])
             bw_real = b[2] - b[0]
             bh_real = b[3] - b[1]
             if bw_real <= 0 or bh_real <= 0:
+                continue
+
+            if sc < self.conf_threshold:
+                if rejected_out is not None:
+                    rejected_out.append({
+                        "label": "plate",
+                        "reason": "below_conf_threshold",
+                        "bbox": b,
+                        "score": sc,
+                        "detail": {"threshold": self.conf_threshold},
+                    })
                 continue
 
             ar = bw_real / bh_real
@@ -225,21 +245,45 @@ class LicensePlateDetector(BaseFaceDetector):
             # With perspective tilt, valid range is [1.25, 2.70].
             # Reject station signboards/banners (ar >= 2.75 or ar < 1.20)
             if not (1.25 <= ar <= 2.70):
+                if rejected_out is not None:
+                    rejected_out.append({
+                        "label": "plate",
+                        "reason": "plate_aspect_ratio",
+                        "bbox": b,
+                        "score": sc,
+                        "detail": {"aspect_ratio": round(float(ar), 3), "valid_range": [1.25, 2.70]},
+                    })
                 continue
 
             # 1. Vertical position check: Vehicle license plates are strictly located in the lower half of the frame (road level).
             # Reject any candidate whose center is located in the upper 50% (station signs, platform boards, billboards, street banners).
             cy = (b[1] + b[3]) * 0.5
             if cy < (orig_h * 0.50):
+                if rejected_out is not None:
+                    rejected_out.append({
+                        "label": "plate",
+                        "reason": "plate_upper_half",
+                        "bbox": b,
+                        "score": sc,
+                        "detail": {"center_y_norm": round(float(cy / orig_h), 3) if orig_h > 0 else 0.0},
+                    })
                 continue
 
             # 2. Maximum height check: license plates on vehicles never occupy > 20% of total video height.
             if bh_real > (orig_h * 0.20):
+                if rejected_out is not None:
+                    rejected_out.append({
+                        "label": "plate",
+                        "reason": "plate_too_tall",
+                        "bbox": b,
+                        "score": sc,
+                        "detail": {"height_norm": round(float(bh_real / orig_h), 3) if orig_h > 0 else 0.0},
+                    })
                 continue
 
             results.append(FaceDetection(
                 bbox=b,
-                score=float(scores[i]),
+                score=sc,
                 landmarks=None,
                 label="plate"
             ))

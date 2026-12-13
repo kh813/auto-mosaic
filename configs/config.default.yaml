@@ -85,3 +85,10 @@ output:
   filename_suffix: "_blurred"    # Output suffix before extension (e.g. foo_blurred.mp4)
   append_params_to_filename: false # Append blur and CRF parameters to output filename (e.g. foo_blurred_(G51-M50-CRF23).mp4)
 
+# Detailed analysis trace logging (for algorithm diagnostics and improvement)
+analysis_log:
+  enabled: false                 # Disabled by default (zero overhead when off)
+  output_dir: ""                 # Default: logs/analysis/ under project directory
+  near_miss_min_conf: 0.25       # Log near-miss detections with score in [near_miss_min_conf, conf_threshold)
+  log_frames_without_events: false # Omit empty frames to keep JSON trace compact
+

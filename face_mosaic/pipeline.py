@@ -7,6 +7,7 @@ Pass 2: Render blur/mosaic with forward/backward padding and pipe directly to ff
 
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any, List
+from dataclasses import asdict
 import time
 import os
 import collections
@@ -24,6 +25,7 @@ from .tracker import FaceTracker
 from .blur import FaceBlurrer
 from .color import compute_color_difference
 from .checkpoint import VideoCheckpoint
+from .analysis_logger import AnalysisLogger
 
 class ProcessingPipeline:
     def __init__(self, config: AppConfig, model_dir: Optional[str] = None):
@@ -194,6 +196,23 @@ class ProcessingPipeline:
 
         min_dets = getattr(self.config.tracking, "min_detections", 3)
         max_interp = getattr(self.config.tracking, "max_interpolation_gap", 16)
+
+        analysis_cfg = getattr(self.config, "analysis_log", None)
+        analysis_enabled = bool(analysis_cfg and getattr(analysis_cfg, "enabled", False))
+        analysis_logger: Optional[AnalysisLogger] = None
+        if analysis_enabled:
+            analysis_logger = AnalysisLogger(
+                input_path=in_path,
+                output_path=out_path,
+                width=out_width,
+                height=out_height,
+                fps=info.fps,
+                estimated_total_frames=info.total_frames,
+                config_snapshot=asdict(self.config),
+                active_provider=self.active_provider,
+                log_frames_without_events=bool(getattr(analysis_cfg, "log_frames_without_events", False)),
+                output_dir=str(getattr(analysis_cfg, "output_dir", "") or ""),
+            )
         tracker = FaceTracker(
             iou_threshold=self.config.tracking.iou_threshold,
             max_missing_frames=self.config.tracking.max_missing_frames,
@@ -204,8 +223,20 @@ class ProcessingPipeline:
             filters_config=self.config.filters,
             fps=info.fps,
             auto_scale_by_fps=getattr(self.config.tracking, "auto_scale_by_fps", True),
-            base_fps=getattr(self.config.tracking, "base_fps", 30.0)
+            base_fps=getattr(self.config.tracking, "base_fps", 30.0),
+            analysis_logger=analysis_logger
         )
+        tracker_effective_params = {
+            "iou_threshold": tracker.iou_threshold,
+            "max_missing_frames": tracker.max_missing_frames,
+            "padding_backward": tracker.padding_backward,
+            "padding_forward": tracker.padding_forward,
+            "min_detections": tracker.min_detections,
+            "max_interpolation_gap": tracker.max_interpolation_gap,
+            "auto_scale_by_fps": tracker.auto_scale_by_fps,
+            "base_fps": tracker.base_fps,
+            "video_fps": tracker.video_fps,
+        }
         if tracker.auto_scale_by_fps and abs(info.fps - tracker.base_fps) > 2.0 and (tracker.padding_backward > 0 or tracker.padding_forward > 0):
             print(
                 f"[FPS-Adaptive Padding] {info.fps:.1f} fps detected: "
@@ -217,8 +248,13 @@ class ProcessingPipeline:
         pass1_done = False
         cached_detections = {}
 
+        # When analysis logging is enabled, bypass Pass 1 cache so every detection/tracking step is captured
+        use_pass1_cache = resume and not analysis_enabled
+        if resume and analysis_enabled:
+            print(f"[Analysis Log] Enabled for {in_path.name} — running full Pass 1 trace (cache bypassed).")
+
         # Check existing checkpoint
-        if resume and checkpoint.matches_input(
+        if use_pass1_cache and checkpoint.matches_input(
             in_path,
             model_name=self.config.model.name,
             conf_threshold=self.config.model.conf_threshold,
@@ -240,7 +276,7 @@ class ProcessingPipeline:
                     last_c = max(cached_detections.keys())
                     print(f"[Resume] Resuming Pass 1 from frame {last_c + 1} (loaded {len(cached_detections)} cached frames).")
         else:
-            if resume:
+            if use_pass1_cache:
                 checkpoint.init_state(
                     in_path,
                     info.total_frames,
@@ -289,32 +325,103 @@ class ProcessingPipeline:
             try:
                 for frame in reader1:
                     if cancel_check and cancel_check():
-                        if resume:
+                        if use_pass1_cache:
                             checkpoint.flush_detections(last_frame=frame_idx - 1)
-                        return {
+                        cancel_res: Dict[str, Any] = {
                             "input": str(in_path),
                             "status": "cancelled",
                             "cancelled": True,
                             "elapsed_seconds": time.time() - start_time
                         }
+                        if analysis_logger is not None:
+                            saved_log = analysis_logger.save(
+                                total_frames=frame_idx,
+                                status="cancelled",
+                                elapsed_seconds=cancel_res["elapsed_seconds"],
+                                tracker_effective_params=tracker_effective_params,
+                            )
+                            cancel_res["analysis_log"] = str(saved_log)
+                        return cancel_res
 
                     if frame_idx in cached_detections:
                         valid_dets = cached_detections[frame_idx]
                     else:
                         valid_dets = []
+                        dropped_dets: List[Dict[str, Any]] = []
+                        vehicle_boxes = []
+
                         if self.config.detect_faces and self.detector is not None:
-                            try:
-                                face_dets = self.detector.detect(frame, orig_shape=(out_height, out_width))
-                            except TypeError:
-                                face_dets = self.detector.detect(frame)
-                            valid_dets.extend([
-                                d for d in face_dets
-                                if min(d.width, d.height) >= self.config.model.min_face_size
-                            ])
+                            if analysis_logger is not None:
+                                near_miss_min = float(getattr(analysis_cfg, "near_miss_min_conf", 0.25))
+                                probe_conf = min(self.config.model.conf_threshold, near_miss_min)
+                                try:
+                                    face_dets = self.detector.detect(
+                                        frame,
+                                        orig_shape=(out_height, out_width),
+                                        min_conf_override=probe_conf,
+                                    )
+                                except TypeError:
+                                    try:
+                                        face_dets = self.detector.detect(frame, orig_shape=(out_height, out_width))
+                                    except TypeError:
+                                        face_dets = self.detector.detect(frame)
+
+                                for d in face_dets:
+                                    if d.score < self.config.model.conf_threshold:
+                                        dropped_dets.append({
+                                            "label": getattr(d, "label", "face"),
+                                            "reason": "below_conf_threshold",
+                                            "bbox": d.bbox,
+                                            "score": d.score,
+                                            "detail": {"threshold": self.config.model.conf_threshold},
+                                        })
+                                    elif min(d.width, d.height) < self.config.model.min_face_size:
+                                        dropped_dets.append({
+                                            "label": getattr(d, "label", "face"),
+                                            "reason": "min_face_size",
+                                            "bbox": d.bbox,
+                                            "score": d.score,
+                                            "detail": {
+                                                "min_dim": round(float(min(d.width, d.height)), 1),
+                                                "min_face_size": self.config.model.min_face_size,
+                                            },
+                                        })
+                                    else:
+                                        valid_dets.append(d)
+                            else:
+                                try:
+                                    face_dets = self.detector.detect(frame, orig_shape=(out_height, out_width))
+                                except TypeError:
+                                    face_dets = self.detector.detect(frame)
+                                valid_dets.extend([
+                                    d for d in face_dets
+                                    if min(d.width, d.height) >= self.config.model.min_face_size
+                                ])
 
                         if self.config.detect_plates and self.plate_detector is not None:
+                            plate_rejected: List[Dict[str, Any]] = []
+                            plate_probe_conf = (
+                                min(self.config.plate_model.conf_threshold, float(getattr(analysis_cfg, "near_miss_min_conf", 0.25)))
+                                if analysis_logger is not None else None
+                            )
+
+                            def _run_plate_detect():
+                                if analysis_logger is not None:
+                                    try:
+                                        return self.plate_detector.detect(
+                                            frame,
+                                            orig_shape=(out_height, out_width),
+                                            min_conf_override=plate_probe_conf,
+                                            rejected_out=plate_rejected,
+                                        )
+                                    except TypeError:
+                                        pass
+                                try:
+                                    return self.plate_detector.detect(frame, orig_shape=(out_height, out_width))
+                                except TypeError:
+                                    return self.plate_detector.detect(frame)
+
                             # 1. First detect vehicles in the frame (if vehicle validation is enabled)
-                            vehicle_boxes = []
                             if self.vehicle_detector is not None:
                                 try:
                                     vehicle_boxes = self.vehicle_detector.detect(frame, orig_shape=(out_height, out_width))
@@ -325,28 +432,52 @@ class ProcessingPipeline:
                                 if len(vehicle_boxes) == 0:
                                     plate_dets = []
                                 else:
-                                    try:
-                                        raw_plates = self.plate_detector.detect(frame, orig_shape=(out_height, out_width))
-                                    except TypeError:
-                                        raw_plates = self.plate_detector.detect(frame)
+                                    raw_plates = _run_plate_detect()
 
                                     # 3. Only keep plates that belong to a detected vehicle
-                                    plate_dets = [
-                                        p for p in raw_plates
-                                        if self.vehicle_detector.is_plate_on_vehicle(p.bbox, vehicle_boxes, orig_h=out_height)
-                                    ]
+                                    plate_dets = []
+                                    for p in raw_plates:
+                                        if self.vehicle_detector.is_plate_on_vehicle(p.bbox, vehicle_boxes, orig_h=out_height):
+                                            plate_dets.append(p)
+                                        elif analysis_logger is not None:
+                                            dropped_dets.append({
+                                                "label": "plate",
+                                                "reason": "plate_not_on_vehicle",
+                                                "bbox": p.bbox,
+                                                "score": p.score,
+                                                "detail": {"vehicle_count": len(vehicle_boxes)},
+                                            })
                             else:
-                                try:
-                                    plate_dets = self.plate_detector.detect(frame, orig_shape=(out_height, out_width))
-                                except TypeError:
-                                    plate_dets = self.plate_detector.detect(frame)
+                                plate_dets = _run_plate_detect()
 
-                            valid_dets.extend([
-                                d for d in plate_dets
-                                if min(d.width, d.height) >= self.config.plate_model.min_plate_size
-                            ])
+                            if analysis_logger is not None and plate_rejected:
+                                dropped_dets.extend(plate_rejected)
 
-                        if resume:
+                            for d in plate_dets:
+                                if min(d.width, d.height) < self.config.plate_model.min_plate_size:
+                                    if analysis_logger is not None:
+                                        dropped_dets.append({
+                                            "label": "plate",
+                                            "reason": "min_plate_size",
+                                            "bbox": d.bbox,
+                                            "score": d.score,
+                                            "detail": {
+                                                "min_dim": round(float(min(d.width, d.height)), 1),
+                                                "min_plate_size": self.config.plate_model.min_plate_size,
+                                            },
+                                        })
+                                else:
+                                    valid_dets.append(d)
+
+                        if analysis_logger is not None:
+                            analysis_logger.log_frame_detections(
+                                frame_idx=frame_idx,
+                                accepted_dets=valid_dets,
+                                dropped_dets=dropped_dets,
+                                vehicles=vehicle_boxes,
+                            )
+
+                        if use_pass1_cache:
                             checkpoint.append_detection(frame_idx, valid_dets)
 
                     tracker.update(frame_idx, frame, valid_dets, orig_shape=(out_height, out_width))
@@ -395,7 +526,7 @@ class ProcessingPipeline:
             # Build blur bbox map for all frames (with padding and interpolation)
             frame_bboxes_map = tracker.get_frame_bboxes_map(total_frames, out_width, out_height)
 
-            if resume:
+            if use_pass1_cache:
                 checkpoint.save_pass1_completed(frame_bboxes_map, total_frames)
 
         # ----------------- PASS 2: Blur Rendering & Encoding -----------------
@@ -482,12 +613,22 @@ class ProcessingPipeline:
                             temp_out_path.unlink()
                         except Exception:
                             pass
-                    return {
+                    cancel_res2: Dict[str, Any] = {
                         "input": str(in_path),
                         "status": "cancelled",
                         "cancelled": True,
                         "elapsed_seconds": time.time() - start_time
                     }
+                    if analysis_logger is not None:
+                        saved_log = analysis_logger.save(
+                            total_frames=total_frames,
+                            status="cancelled",
+                            elapsed_seconds=cancel_res2["elapsed_seconds"],
+                            active_encoder=writer.active_encoder,
+                            tracker_effective_params=tracker_effective_params,
+                        )
+                        cancel_res2["analysis_log"] = str(saved_log)
+                    return cancel_res2
 
                 sample_interval = max(1, total_frames // 20)
                 need_mask = (f_idx % sample_interval == 0)
@@ -522,7 +663,7 @@ class ProcessingPipeline:
             temp_out_path.rename(out_path)
 
         # Processing succeeded completely - clean up checkpoint
-        if resume:
+        if use_pass1_cache:
             checkpoint.cleanup()
 
         total_elapsed = time.time() - start_time
@@ -543,6 +684,18 @@ class ProcessingPipeline:
             "active_encoder": writer.active_encoder,
             "status": "success"
         }
+
+        if analysis_logger is not None:
+            saved_log = analysis_logger.save(
+                total_frames=total_frames,
+                status="success",
+                elapsed_seconds=total_elapsed,
+                processing_fps=fps_proc,
+                active_encoder=writer.active_encoder,
+                tracker_effective_params=tracker_effective_params,
+            )
+            result["analysis_log"] = str(saved_log)
+            print(f"[Analysis Log] Saved trace to: {saved_log}")
 
         print(f"Finished {in_path.name} -> {out_path.name} in {total_elapsed:.2f}s ({fps_proc:.2f} fps). Color MAE: {avg_mae:.4f}")
         return result
